@@ -5,7 +5,7 @@ version = 4
 [[package]]
 name = "den-extension"
 version = "0.1.0"
-source = "git+https://github.com/patrickiel/den#0d2de4c284978c289f39b0f13fd2fcd3204e5bb5"
+source = "git+https://github.com/patrickiel/den#a29c686d07f86aecb3f42de1c3a2997771ca501b"
 dependencies = [
  "serde",
  "serde_json",

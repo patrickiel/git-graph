@@ -162,6 +162,40 @@ pub fn remotes(top: &Path) -> Vec<String> {
     run(top, &["remote"]).map(|out| out.lines().map(str::trim).filter(|l| !l.is_empty()).map(str::to_string).collect()).unwrap_or_default()
 }
 
+/// Check out the branch a badge names and pull it; nothing is pulled when the
+/// checkout fails. A remote branch goes to the local branch of its name, made
+/// if there is none. An error comes with the step that failed.
+pub fn switch_and_pull(top: &Path, kind: RefKind, name: &str) -> Result<(), (&'static str, String)> {
+    let checkout = |args: &[&str]| run(top, args).map(drop).map_err(|e| ("Checkout", e));
+    let remote = match kind {
+        RefKind::Remote => {
+            let split = remotes(top).into_iter().filter_map(|r| Some((name.strip_prefix(&r)?.strip_prefix('/')?.to_string(), r))).max_by_key(|(_, r)| r.len());
+            Some(split.ok_or_else(|| ("Checkout", format!("No remote has the branch {name}.")))?)
+        }
+        _ => None,
+    };
+    let local = remote.as_ref().map_or(name, |(branch, _)| branch);
+    let full = format!("refs/heads/{local}");
+    let exists = run(top, &["show-ref", "--verify", "--quiet", &full]).is_ok();
+    let upstream = run(top, &["for-each-ref", "--format=%(upstream)", &full]).unwrap_or_default().trim().to_string();
+    if remote.is_some() && !upstream.is_empty() && upstream != format!("refs/remotes/{name}") {
+        let upstream = upstream.trim_start_matches("refs/remotes/");
+        return Err(("Checkout", format!("The local branch {local} tracks {upstream}, not {name}.")));
+    }
+    if !exists {
+        checkout(&["checkout", "-b", local, "--track", &format!("refs/remotes/{name}")])?;
+    } else if head(top).1.as_deref() != Some(local) {
+        checkout(&["checkout", local, "--"])?;
+    }
+    let pulled = match &remote {
+        Some((branch, remote)) if exists && upstream.is_empty() => run(top, &["pull", remote, branch]),
+        // A branch only here has nothing to pull.
+        None if upstream.is_empty() => return Ok(()),
+        _ => run(top, &["pull"]),
+    };
+    pulled.map(drop).map_err(|e| ("Pull", e))
+}
+
 /// A file changed and not committed.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Change {
@@ -380,6 +414,56 @@ mod tests {
         std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
         assert_eq!(status(&dir).unwrap()[0].worktree, 'M');
         _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn switches_to_a_branch_and_pulls_it() {
+        let base = std::env::temp_dir().join(format!("git-graph-switch-{}", std::process::id()));
+        _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let (theirs, ours) = (base.join("theirs"), base.join("ours"));
+        run(&base, &["init", "-q", "-b", "main", "theirs"]).unwrap();
+        for (key, value) in [("user.name", "T"), ("user.email", "t@x"), ("commit.gpgsign", "false")] {
+            run(&theirs, &["config", key, value]).unwrap();
+        }
+        let commit = |branch: &str, file: &str| {
+            run(&theirs, &["checkout", "-q", branch]).unwrap();
+            std::fs::write(theirs.join(file), "x\n").unwrap();
+            run(&theirs, &["add", "."]).unwrap();
+            run(&theirs, &["commit", "-q", "-m", file]).unwrap();
+        };
+        std::fs::write(theirs.join("a"), "a\n").unwrap();
+        run(&theirs, &["add", "."]).unwrap();
+        run(&theirs, &["commit", "-q", "-m", "a"]).unwrap();
+        run(&theirs, &["branch", "feat/x"]).unwrap();
+        run(&base, &["clone", "-q", "theirs", "ours"]).unwrap();
+        let on = || head(&ours).1.unwrap();
+
+        // The checked-out branch is only pulled.
+        commit("main", "b");
+        switch_and_pull(&ours, RefKind::Local, "main").unwrap();
+        assert!(on() == "main" && ours.join("b").exists());
+        // A remote branch gets a local one, at its newest commit.
+        commit("feat/x", "c");
+        switch_and_pull(&ours, RefKind::Remote, "origin/feat/x").unwrap();
+        assert!(on() == "feat/x" && ours.join("c").exists());
+        // And its local one is used when there is one.
+        commit("main", "d");
+        switch_and_pull(&ours, RefKind::Remote, "origin/main").unwrap();
+        assert!(on() == "main" && ours.join("d").exists());
+        // A branch without an upstream is only checked out.
+        run(&ours, &["branch", "--no-track", "alone"]).unwrap();
+        switch_and_pull(&ours, RefKind::Local, "alone").unwrap();
+        assert_eq!(on(), "alone");
+        // One of the same name that tracks another is left alone.
+        run(&ours, &["branch", "--set-upstream-to=origin/feat/x", "main"]).unwrap();
+        assert_eq!(switch_and_pull(&ours, RefKind::Remote, "origin/main").unwrap_err().0, "Checkout");
+        assert_eq!(on(), "alone");
+        // Changes the checkout would overwrite stop it.
+        std::fs::write(ours.join("c"), "mine\n").unwrap();
+        assert_eq!(switch_and_pull(&ours, RefKind::Local, "feat/x").unwrap_err().0, "Checkout");
+        assert_eq!((on().as_str(), std::fs::read_to_string(ours.join("c")).unwrap().as_str()), ("alone", "mine\n"));
+        _ = std::fs::remove_dir_all(&base);
     }
 
     fn details_root(dir: &Path, hash: &str) -> Details {

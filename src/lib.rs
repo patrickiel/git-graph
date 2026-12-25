@@ -382,6 +382,8 @@ impl Worker {
                     _ = self.host.open_file(root, &path.to_string_lossy(), None);
                 }
             }
+            "branch-open" => self.switch_and_pull(root, RefKind::Local, target),
+            "remote-open" => self.switch_and_pull(root, RefKind::Remote, target),
             "copy-hash" => _ = self.host.copy(&target),
             "file-copy-path" => {
                 if let Ok(file) = serde_json::from_str::<FileRef>(&target) {
@@ -433,6 +435,21 @@ impl Worker {
             let args: Vec<&str> = args.iter().map(String::as_str).collect();
             let result = git::run(&top, &args);
             _ = jobs.send(Job::Done { root, what, result });
+        });
+    }
+
+    /// A branch's badge was double-clicked: check it out and pull it.
+    fn switch_and_pull(&self, root: &str, kind: RefKind, name: String) {
+        let Some(repo) = self.repos.get(root) else { return };
+        let current = kind == RefKind::Local && repo.head_branch.as_deref() == Some(name.as_str());
+        self.host.toast(if current { format!("Pulling {name}…") } else { format!("Switching to {name}…") });
+        let (jobs, root, top) = (self.jobs.clone(), root.to_string(), repo.top.clone());
+        std::thread::spawn(move || {
+            let (what, result) = match git::switch_and_pull(&top, kind, &name) {
+                Ok(()) => ("Pull", Ok(String::new())),
+                Err((what, err)) => (what, Err(err)),
+            };
+            _ = jobs.send(Job::Done { root, what: what.into(), result });
         });
     }
 
@@ -910,11 +927,11 @@ fn badges(repo: &Repo, hash: &str, color: &str) -> Vec<Span> {
     for r in refs {
         let span = match r.kind {
             RefKind::Local if Some(r.name.as_str()) == current => {
-                Span::text(r.name.clone()).background(color).bold().icon("git-branch").tooltip(format!("{} (checked out)", r.name)).menu("branch-head", r.name.clone())
+                Span::text(r.name.clone()).background(color).bold().icon("git-branch").tooltip(format!("{} (checked out), double-click to pull", r.name)).menu("branch-head", r.name.clone()).double_action("branch-open", r.name.clone())
             }
-            RefKind::Local => Span::text(r.name.clone()).background(color).icon("git-branch").tooltip(format!("Branch {}", r.name)).menu("branch", r.name.clone()),
+            RefKind::Local => Span::text(r.name.clone()).background(color).icon("git-branch").tooltip(format!("Branch {}, double-click to switch and pull", r.name)).menu("branch", r.name.clone()).double_action("branch-open", r.name.clone()),
             RefKind::Remote if !repo.show_remotes => continue,
-            RefKind::Remote => Span::text(r.name.clone()).background("#4b5563").italic().icon("cloud").tooltip(format!("Remote branch {}", r.name)).menu("remote", r.name.clone()),
+            RefKind::Remote => Span::text(r.name.clone()).background("#4b5563").italic().icon("cloud").tooltip(format!("Remote branch {}, double-click to switch and pull", r.name)).menu("remote", r.name.clone()).double_action("remote-open", r.name.clone()),
             RefKind::Tag => Span::text(r.name.clone()).background("#7c5e10").icon("tag").tooltip(format!("Tag {}", r.name)).menu("tag", r.name.clone()),
         };
         spans.push(span);
